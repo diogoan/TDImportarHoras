@@ -227,21 +227,49 @@ function importDays_(sheet, layout, days) {
   const intervals = fetchWorklog_(auth, keys[0], keys[keys.length - 1]);
   const blocksByDay = groupBlocksByDay_(buildBlocks_(intervals), tz);
 
-  const result = { filled: [], noData: [], merged: [], auth: auth };
+  const maxPairs = layout.pairs.length;
+  const result = { filled: [], noData: [], tooMany: [], auth: auth };
+  const toWrite = [];
   for (const day of days) {
     const blocks = blocksByDay[day.key] || [];
     if (!blocks.length) {
       const weekDay = new Date(dateKeyToUtc_(day.key)).getUTCDay();
       if (weekDay !== 0 && weekDay !== 6) result.noData.push(day.label); // fim de semana vazio é o normal
-      continue;
+    } else if (blocks.length > maxPairs) {
+      // Não junta períodos automaticamente: o dia fica como está e é avisado.
+      result.tooMany.push({ day: day, blocks: blocks });
+    } else {
+      toWrite.push({ day: day, blocks: blocks });
     }
-    const fit = fitBlocks_(blocks, layout.pairs.length);
-    writeDay_(sheet, layout, day, fit, tz);
-    result.filled.push(day.label);
-    if (fit.mergedGaps.length) result.merged.push(day.label);
+  }
+
+  if (result.tooMany.length) {
+    const ui = SpreadsheetApp.getUi();
+    ui.alert(`Dias com mais de ${maxPairs} períodos`, tooManyMessage_(result.tooMany, maxPairs, tz), ui.ButtonSet.OK);
+  }
+
+  for (const item of toWrite) {
+    writeDay_(sheet, layout, item.day, item.blocks, tz);
+    result.filled.push(item.day.label);
   }
   SpreadsheetApp.flush();
   return result;
+}
+
+/** Texto do aviso dos dias com mais períodos do que pares de colunas. */
+function tooManyMessage_(tooMany, maxPairs, tz) {
+  const time = ms => formatDate_(new Date(ms), tz, 'H:mm');
+  const lines = tooMany.map(({ day, blocks }) => {
+    const periods = blocks.map(b => `${time(b.s)}–${time(b.e)}`).join(', ');
+    const gaps = blocks.slice(1).map((b, i) => `${time(blocks[i].e)}–${time(b.s)} (${formatGap_(b.s - blocks[i].e)})`).join(', ');
+    return `${day.label} – ${blocks.length} períodos: ${periods}\n      intervalos: ${gaps}`;
+  });
+  return `Estes dias têm mais períodos de trabalho no Time Doctor do que os ${maxPairs} pares de ` +
+    'Chegada/Saída da planilha e NÃO serão importados (as linhas ficam como estão):\n\n' +
+    lines.join('\n\n') +
+    '\n\nSe for o caso, junte os períodos no Time Doctor (adicionando tempo no intervalo entre eles) ' +
+    'e importe esses dias de novo com "Importar horas das linhas selecionadas". ' +
+    'Os demais dias serão importados normalmente.';
 }
 
 /** Retorna os intervalos trabalhados [{s, e, mode}] (ms UTC) que cobrem os dias pedidos. */
@@ -300,10 +328,9 @@ function buildBlocks_(intervals) {
   for (const i of work) {
     const last = blocks[blocks.length - 1];
     if (last && i.s - last.e <= tolerance) {
-      last.worked += Math.max(0, i.e - Math.max(i.s, last.e));
       last.e = Math.max(last.e, i.e);
     } else {
-      blocks.push({ s: i.s, e: i.e, worked: i.e - i.s });
+      blocks.push({ s: i.s, e: i.e });
     }
   }
   return blocks.filter(b => b.e - b.s >= CONFIG.minBlockSeconds * 1000);
@@ -319,31 +346,12 @@ function groupBlocksByDay_(blocks, tz) {
   return byDay;
 }
 
-/**
- * Se o dia tem mais blocos que pares de colunas, junta os blocos separados
- * pelas menores pausas (essas pausas passam a contar como trabalho).
- */
-function fitBlocks_(blocks, maxPairs) {
-  const list = blocks.map(b => ({ s: b.s, e: b.e, worked: b.worked }));
-  const mergedGaps = [];
-  while (list.length > maxPairs) {
-    let best = 0;
-    for (let i = 1; i < list.length - 1; i++) {
-      if (list[i + 1].s - list[i].e < list[best + 1].s - list[best].e) best = i;
-    }
-    const a = list[best];
-    const b = list[best + 1];
-    mergedGaps.push({ s: a.e, e: b.s });
-    list.splice(best, 2, { s: a.s, e: b.e, worked: a.worked + b.worked });
-  }
-  return { blocks: list, mergedGaps: mergedGaps };
-}
-
-function writeDay_(sheet, layout, day, fit, tz) {
+/** Grava os blocos do dia (no máximo um por par de colunas) e limpa os pares que sobrarem. */
+function writeDay_(sheet, layout, day, blocks, tz) {
   const time = ms => formatDate_(new Date(ms), tz, 'H:mm') + ':00'; // trunca os segundos, como o Time Doctor exibe
   const values = [];
   layout.pairs.forEach((pair, i) => {
-    const block = fit.blocks[i];
+    const block = blocks[i];
     values.push(block ? time(block.s) : '', block ? time(block.e) : '');
   });
 
@@ -355,20 +363,8 @@ function writeDay_(sheet, layout, day, fit, tz) {
     cols.forEach((c, i) => sheet.getRange(day.row, c).setValue(values[i]));
   }
 
-  const noteCell = sheet.getRange(day.row, cols[0]);
-  if (fit.mergedGaps.length) {
-    const minutes = ms => Math.round(ms / 60000);
-    const gaps = fit.mergedGaps
-      .map(g => `${formatDate_(new Date(g.s), tz, 'H:mm')}–${formatDate_(new Date(g.e), tz, 'H:mm')} (${minutes(g.e - g.s)} min)`)
-      .join(', ');
-    const worked = fit.blocks.reduce((sum, b) => sum + b.worked, 0);
-    noteCell.setNote(
-      `${NOTE_PREFIX} o dia teve ${fit.blocks.length + fit.mergedGaps.length} períodos de trabalho; ` +
-      `para caber em ${layout.pairs.length} pares, a(s) pausa(s) ${gaps} foi(ram) contada(s) como trabalho. ` +
-      `Total no Time Doctor: ${formatDuration_(worked)}.`);
-  } else if (day.note && day.note.indexOf(NOTE_PREFIX) === 0) {
-    noteCell.clearNote();
-  }
+  // Versões anteriores do script deixavam uma nota ao juntar períodos; ela deixa de valer.
+  if (day.note && day.note.indexOf(NOTE_PREFIX) === 0) sheet.getRange(day.row, cols[0]).clearNote();
 }
 
 // ---------------------------------------------------------------------------
@@ -439,8 +435,8 @@ function summary_(result, kept) {
   const lines = [`Dias preenchidos: ${result.filled.length ? result.filled.join(', ') : 'nenhum'}`];
   if (result.noData.length) lines.push(`Dias úteis sem horas no Time Doctor (não alterados): ${result.noData.join(', ')}`);
   if (kept.length) lines.push(`Já preenchidos (mantidos): ${kept.map(d => d.label).join(', ')}`);
-  if (result.merged.length) {
-    lines.push(`Dias com mais períodos que pares de colunas (veja a nota na célula de Chegada): ${result.merged.join(', ')}`);
+  if (result.tooMany.length) {
+    lines.push(`NÃO importados, com períodos demais (veja o aviso anterior): ${result.tooMany.map(t => t.day.label).join(', ')}`);
   }
   const expires = Date.parse(result.auth.expires);
   if (expires && expires - Date.now() < 15 * DAY_MS) {
@@ -470,9 +466,10 @@ function formatIsoDate_(iso) {
   return ms ? formatDate_(new Date(ms), spreadsheetTimeZone_(), 'dd/MM/yyyy') : '?';
 }
 
-function formatDuration_(ms) {
-  const minutes = Math.floor(ms / 60000);
-  return Math.floor(minutes / 60) + ':' + String(minutes % 60).padStart(2, '0');
+/** Duração de um intervalo: "15 min" ou "1h05". */
+function formatGap_(ms) {
+  const minutes = Math.round(ms / 60000);
+  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, '0')}`;
 }
 
 function dateKeyToUtc_(key) {

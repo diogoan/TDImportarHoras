@@ -53,7 +53,7 @@ crie uma senha: na tela de login de https://2.timedoctor.com clique em
      o script pergunta antes de substituir.
 
 Ao final aparece um resumo com os dias preenchidos, os dias úteis sem horas no Time Doctor e
-os avisos.
+os dias não importados por terem períodos demais.
 
 ## Regras
 
@@ -65,9 +65,10 @@ os avisos.
 - Os segundos são descartados (`9:17:59` vira `9:17`), como o Time Doctor exibe.
 - Contam como trabalho: computador, manual, mobile, offline e **reuniões** do calendário.
   Não contam: pausas (break) e licenças (leave).
-- Se o dia tiver mais períodos do que pares de colunas, as **menores pausas** são somadas como
-  trabalho para caber, e a célula da primeira Chegada recebe uma nota com as pausas somadas e o
-  total real do Time Doctor.
+- Se o dia tiver **mais períodos do que pares de colunas**, ele **não é importado** (a linha fica
+  como está) e, antes de gravar os outros dias, aparece um aviso com os períodos e os intervalos
+  entre eles. Assim você decide no Time Doctor se junta períodos (adicionando tempo no intervalo)
+  e depois importa esse dia de novo com **Importar horas das linhas selecionadas**.
 - Horários no fuso do seu usuário no Time Doctor (ou da planilha). Para fixar outro, altere
   `CONFIG.timeZone` no início do script, onde também ficam as demais configurações.
 
