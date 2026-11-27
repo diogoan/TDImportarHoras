@@ -122,11 +122,12 @@ function importMonth() {
 // ---------------------------------------------------------------------------
 
 function showConnectDialog() {
-  const props = PropertiesService.getUserProperties().getProperties();
+  const props = ensureExpiry_(PropertiesService.getUserProperties().getProperties());
   const template = HtmlService.createTemplate(CONNECT_DIALOG_HTML);
   template.email = props.email || '';
   template.status = props.token
-    ? `Conectado como ${props.userName || props.email} (${props.companyName}) até ${formatIsoDate_(props.expires)}.`
+    ? `Conectado como ${props.userName || props.email} (${props.companyName})` +
+      (props.expires ? ` até ${formatIsoDate_(props.expires)}.` : '.')
     : 'Não conectado.';
   SpreadsheetApp.getUi().showModalDialog(
     template.evaluate().setWidth(380).setHeight(330),
@@ -144,6 +145,7 @@ function connect(email, password, totpCode) {
   const payload = { email: email, password: String(password), permissions: 'read' };
   if (totpCode && String(totpCode).trim()) payload.totpCode = String(totpCode).trim();
 
+  const loginAt = Date.now();
   const response = UrlFetchApp.fetch(TD_API + '/authorization/login', {
     method: 'post',
     contentType: 'application/json',
@@ -167,9 +169,15 @@ function connect(email, password, totpCode) {
   if (!data.token || !companies.length) throw new Error('O Time Doctor não retornou token ou empresa para esta conta.');
   const company = pickCompany_(companies);
 
-  PropertiesService.getUserProperties().setProperties({
+  // A resposta do login não traz a expiração (apesar da documentação): ela vem da lista de tokens.
+  const info = tokenInfo_(data.token, loginAt);
+  const expires = toIsoDate_(data.expires) || info.expires;
+
+  const props = PropertiesService.getUserProperties();
+  const previousToken = props.getProperty('token');
+  props.setProperties({
     token: data.token,
-    expires: data.expires || '',
+    expires: expires,
     userId: data.id,
     userName: data.name || '',
     email: email,
@@ -177,22 +185,79 @@ function connect(email, password, totpCode) {
     companyName: company.name || '',
     timeZone: company.timezone || data.timezones || '',
   });
-  return `Conectado como ${data.name || email} (${company.name}). O acesso vale até ${formatIsoDate_(data.expires)}.`;
+
+  // Cada conexão gera um token novo: invalida os que este script criou antes.
+  if (previousToken && previousToken !== data.token) logout_(previousToken);
+  info.staleIds.forEach(id => apiGet_(data.token, '/logout/by-id?id=' + encodeURIComponent(id)));
+
+  return `Conectado como ${data.name || email} (${company.name}). ` +
+    (expires ? `O acesso vale até ${formatIsoDate_(expires)}.` : 'O acesso vale por 6 meses.');
 }
 
 function disconnect() {
   const props = PropertiesService.getUserProperties();
   const token = props.getProperty('token');
-  if (token) {
-    // Invalida o token no Time Doctor (melhor esforço).
-    UrlFetchApp.fetch(TD_API + '/logout', {
-      headers: { Authorization: 'JWT ' + token, Accept: 'application/json' },
-      muteHttpExceptions: true,
-    });
-  }
+  if (token) logout_(token);
   ['token', 'expires', 'userId', 'userName', 'companyId', 'companyName', 'timeZone']
     .forEach(k => props.deleteProperty(k));
   SpreadsheetApp.getUi().alert('Desconectado do Time Doctor.');
+}
+
+/** Invalida o token no Time Doctor (melhor esforço). */
+function logout_(token) {
+  apiGet_(token, '/logout');
+}
+
+/** GET na API sem lançar erro HTTP; retorna {code, body}. */
+function apiGet_(token, path) {
+  const response = UrlFetchApp.fetch(TD_API + path, {
+    headers: { Authorization: 'JWT ' + token, Accept: 'application/json' },
+    muteHttpExceptions: true,
+  });
+  return { code: response.getResponseCode(), body: parseJson_(response.getContentText()) };
+}
+
+/**
+ * Procura este token na lista de tokens ativos do usuário (GET /users/tokens) e
+ * retorna a expiração dele e os ids dos outros tokens criados por este mesmo
+ * script (mesmo User-Agent). A lista só mostra o final de cada token, então o
+ * token é reconhecido pelo final. Se não der para reconhecer, usa o único token
+ * criado desde createdSince (o login que acabou de acontecer) só para a
+ * expiração, sem invalidar nada.
+ * @return {{expires:string, staleIds:string[]}}
+ */
+function tokenInfo_(token, createdSince) {
+  const none = { expires: '', staleIds: [] };
+  const result = apiGet_(token, '/users/tokens?sort=_createdAt&limit=100');
+  if (result.code !== 200 || !Array.isArray(result.body.data)) return none;
+  const list = result.body.data;
+
+  const tail = t => String(t.token || '').replace(/^[*•.…\s]+/, '');
+  const isThis = t => tail(t).length >= 4 && String(token).slice(-tail(t).length) === tail(t);
+  const matches = list.filter(isThis);
+  if (matches.length === 1) {
+    const self = matches[0];
+    const staleIds = self.userAgent
+      ? list.filter(t => !isThis(t) && t.id && t.userAgent === self.userAgent).map(t => t.id)
+      : [];
+    return { expires: toIsoDate_(self.expiresAt), staleIds: staleIds };
+  }
+  if (createdSince) {
+    const recent = list.filter(t => Date.parse(t.createdAt) >= createdSince - 2 * 60 * 1000);
+    if (recent.length === 1) return { expires: toIsoDate_(recent[0].expiresAt), staleIds: [] };
+  }
+  return none;
+}
+
+/** Conexões feitas antes desta versão não guardaram a expiração: busca e guarda. */
+function ensureExpiry_(props) {
+  if (!props.token || toIsoDate_(props.expires)) return props;
+  const expires = tokenInfo_(props.token).expires;
+  if (expires) {
+    PropertiesService.getUserProperties().setProperty('expires', expires);
+    props.expires = expires;
+  }
+  return props;
 }
 
 function pickCompany_(companies) {
@@ -205,6 +270,7 @@ function pickCompany_(companies) {
 function getAuth_() {
   const p = PropertiesService.getUserProperties().getProperties();
   if (!p.token) throw new Error('Conecte-se primeiro: menu Time Doctor > Conectar ao Time Doctor…');
+  ensureExpiry_(p);
   if (p.expires && Date.parse(p.expires) < Date.now()) {
     throw new Error('Seu acesso ao Time Doctor expirou. Conecte-se de novo: menu Time Doctor > Conectar ao Time Doctor…');
   }
@@ -459,6 +525,14 @@ function spreadsheetTimeZone_() {
 
 function formatDate_(date, tz, pattern) {
   return Utilities.formatDate(date, tz, pattern);
+}
+
+/** Data ISO, epoch (s ou ms) ou vazio -> ISO 8601, ou '' se não der para ler. */
+function toIsoDate_(value) {
+  if (value === null || value === undefined || value === '') return '';
+  let ms = /^\d+$/.test(String(value)) ? Number(value) : Date.parse(String(value));
+  if (ms && ms < 1e11) ms *= 1000; // epoch em segundos
+  return ms ? new Date(ms).toISOString() : '';
 }
 
 function formatIsoDate_(iso) {
